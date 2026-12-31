@@ -528,7 +528,19 @@
       root.querySelectorAll('i[class*="ph-"]').forEach(renderIcon);
     }
 
-    document.addEventListener('DOMContentLoaded', () => {
+    // [안전장치] index.html 에 예전 버전 코드가 뒤에 같이 붙어 있으면(덮어쓰기 대신 이어 붙인 경우)
+    // 제목줄이 두 번 보이고 예전 로딩 화면이 끝없이 돌았습니다.
+    // 이 앱의 끝 표시(#app-end) 뒤에 붙은 것은 모두 지우고, 예전 코드는 실행되지 않게 막습니다.
+    let duplicateCodeRemoved = false;
+    document.addEventListener('DOMContentLoaded', (domEvent) => {
+      {
+        const endMark = document.getElementById('app-end');
+        if (endMark && document.querySelectorAll('[id="view-loading"]').length > 1) {
+          domEvent.stopImmediatePropagation(); // 뒤에 붙은 예전 코드의 시작 함수는 실행되지 않게
+          while (endMark.nextSibling) endMark.nextSibling.remove();
+          duplicateCodeRemoved = true;
+        }
+      }
 
       renderAllIcons();
 
@@ -597,7 +609,7 @@
 
       // --- STATE MANAGEMENT ---
       const DEFAULT_RATE = 1.5; // 기본 읽기 속도 (고정)
-      const APP_VERSION = '2026.12.31-fast'; // 배포 후 설정 화면 맨 아래에서 이 값이 보이면 새 버전 적용 완료
+      const APP_VERSION = '2026.12.31-fast2'; // 배포 후 설정 화면 맨 아래에서 이 값이 보이면 새 버전 적용 완료
       document.getElementById('app-version').textContent = APP_VERSION;
       let state = {
         documents: [],          // 서재 (마지막으로 읽은 순)
@@ -2363,6 +2375,9 @@
       }
 
       // --- START ---
+      if (duplicateCodeRemoved) {
+        setTimeout(() => showToast('index.html 안에 예전 버전 코드가 함께 들어 있어 무시했어요. 파일 내용을 모두 지운 뒤 새 코드만 붙여넣어 주세요.', 'error'), 600);
+      }
       initTheme();
       initLayoutAndSettings();
       initSentenceDelegatedEvents();
@@ -2371,5 +2386,6 @@
 
     });
   </script>
+  <div id="app-end" hidden></div>
 </body>
 </html>
