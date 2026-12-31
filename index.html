@@ -339,12 +339,12 @@
         <div class="pr-2">
           <div class="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
             <i class="ph-bold ph-battery text-emerald-500 text-sm"></i>
-            <span>자동 절전 화면</span>
+            <span>화면을 꺼도 계속 읽기</span>
           </div>
-          <p class="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">재생 중 30초 동안 화면을 만지지 않으면 검은 화면으로 바꿔 배터리를 아낍니다. (소리는 계속 나옵니다)</p>
+          <p class="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">켜면 재생 중 화면을 끄거나 다른 앱으로 가도 계속 읽습니다 (잠금 화면·이어폰 버튼으로 조작). 끄면 화면이 꺼질 때 그 문장에서 멈춥니다.</p>
         </div>
         <label class="relative inline-flex items-center cursor-pointer shrink-0">
-          <input type="checkbox" id="toggle-auto-saver" class="sr-only peer" checked>
+          <input type="checkbox" id="toggle-bg-play" class="sr-only peer" checked>
           <div class="w-9 h-5 bg-slate-300 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-brand-600"></div>
         </label>
       </div>
@@ -609,7 +609,7 @@
 
       // --- STATE MANAGEMENT ---
       const DEFAULT_RATE = 1.5; // 기본 읽기 속도 (고정)
-      const APP_VERSION = '2026.12.31-bg'; // 배포 후 설정 화면 맨 아래에서 이 값이 보이면 새 버전 적용 완료
+      const APP_VERSION = '2026.12.31-bg2'; // 배포 후 설정 화면 맨 아래에서 이 값이 보이면 새 버전 적용 완료
       document.getElementById('app-version').textContent = APP_VERSION;
       let state = {
         documents: [],          // 서재 (마지막으로 읽은 순)
@@ -630,7 +630,8 @@
         fontSize: parseInt(lsGet('tts_font_size')) || 16,
         playerPos: lsGet('tts_player_pos') || 'bottom',
         wakeLockEnabled: lsGet('tts_wake_lock') === 'true', // 기본: 꺼짐 (화면이 꺼져도 계속 읽음)
-        autoSaver: lsGet('tts_auto_saver') !== 'false',
+        autoSaver: false, // 자동 절전 화면은 '화면을 꺼도 계속 읽기'로 대체
+        bgPlay: lsGet('tts_bg_play') !== 'false', // 기본: 켜짐
         autoScroll: true,
         bookmarks: [] // 현재 문서의 책갈피 [{ sentenceIdx, createdAt }]
       };
@@ -672,6 +673,8 @@
           if (state.isPlaying) await requestWakeLock();
         }
         if (document.visibilityState === 'hidden') {
+          // '화면을 꺼도 계속 읽기'가 꺼져 있으면 화면이 꺼질 때 그 문장에서 멈춤
+          if (state.isPlaying && !state.bgPlay) pauseSpeech();
           flushCurrentProgress();
         }
       });
@@ -714,7 +717,7 @@
       const inputFontSize = document.getElementById('input-font-size');
       const valFontSize = document.getElementById('val-font-size');
       const toggleWakeLock = document.getElementById('toggle-wake-lock');
-      const toggleAutoSaver = document.getElementById('toggle-auto-saver');
+      const toggleBgPlay = document.getElementById('toggle-bg-play');
       const btnSaver = document.getElementById('btn-saver');
       const saverOverlay = document.getElementById('saver-overlay');
       const saverInfo = document.getElementById('saver-info');
@@ -793,7 +796,7 @@
           playerPos: state.playerPos,
           theme: document.documentElement.classList.contains('dark') ? 'dark' : 'light',
           wakeLock: state.wakeLockEnabled,
-          autoSaver: state.autoSaver,
+          bgPlay: state.bgPlay,
           voiceName: state.selectedVoiceName || ''
         };
       }
@@ -808,7 +811,7 @@
         if (fontSize !== null) { state.fontSize = Math.round(fontSize); lsSet('tts_font_size', state.fontSize); }
         if (s.playerPos === 'top' || s.playerPos === 'bottom') { state.playerPos = s.playerPos; lsSet('tts_player_pos', s.playerPos); }
         if (typeof s.wakeLock === 'boolean') { state.wakeLockEnabled = s.wakeLock; lsSet('tts_wake_lock', s.wakeLock); }
-        if (typeof s.autoSaver === 'boolean') { state.autoSaver = s.autoSaver; lsSet('tts_auto_saver', s.autoSaver); }
+        if (typeof s.bgPlay === 'boolean') { state.bgPlay = s.bgPlay; lsSet('tts_bg_play', s.bgPlay); }
         if (s.theme === 'dark' || s.theme === 'light') {
           document.documentElement.classList.toggle('dark', s.theme === 'dark');
           lsSet('theme', s.theme);
@@ -831,7 +834,7 @@
         if (inputFontSize) inputFontSize.value = state.fontSize;
         if (valFontSize) valFontSize.textContent = `${state.fontSize}px`;
         if (toggleWakeLock) toggleWakeLock.checked = state.wakeLockEnabled;
-        if (toggleAutoSaver) toggleAutoSaver.checked = state.autoSaver;
+        if (toggleBgPlay) toggleBgPlay.checked = state.bgPlay;
         if (inputRate) inputRate.value = state.rate;
         if (valRate) valRate.textContent = formatRate(state.rate);
         if (btnSpeed) btnSpeed.textContent = formatRate(state.rate);
@@ -2099,7 +2102,7 @@
         saverActive = true;
         saverAuto = isAuto;
         saverInfo.lastElementChild.textContent = isAuto
-          ? '두 번 탭하면 돌아갑니다 · 자동 절전은 설정에서 끌 수 있어요'
+          ? '두 번 탭하면 돌아갑니다'
           : '두 번 탭하면 돌아갑니다';
         saverOverlay.classList.remove('hidden');
         updateSaverInfo();
@@ -2158,9 +2161,10 @@
         idleWatchTimer = null;
       }
 
-      toggleAutoSaver.addEventListener('change', (e) => {
-        state.autoSaver = e.target.checked;
-        lsSet('tts_auto_saver', state.autoSaver);
+      toggleBgPlay.addEventListener('change', (e) => {
+        state.bgPlay = e.target.checked;
+        lsSet('tts_bg_play', state.bgPlay);
+        showToast(state.bgPlay ? '화면을 꺼도 계속 읽어요.' : '화면이 꺼지면 읽기를 멈춰요.', 'info');
       });
 
       // --- EVENT LISTENERS ---
