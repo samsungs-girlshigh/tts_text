@@ -327,10 +327,10 @@
             <i class="ph-bold ph-sun text-amber-500 text-sm"></i>
             <span>재생 중 화면 꺼짐 방지</span>
           </div>
-          <p class="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">음성 읽기 동작 중 핸드폰 화면이 자동으로 꺼지는 것을 방지합니다.</p>
+          <p class="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">화면을 계속 켜 두고 싶을 때만 켜세요. 꺼져 있어도 화면이 꺼진 뒤 계속 읽습니다.</p>
         </div>
         <label class="relative inline-flex items-center cursor-pointer shrink-0">
-          <input type="checkbox" id="toggle-wake-lock" class="sr-only peer" checked>
+          <input type="checkbox" id="toggle-wake-lock" class="sr-only peer">
           <div class="w-9 h-5 bg-slate-300 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-brand-600"></div>
         </label>
       </div>
@@ -609,7 +609,7 @@
 
       // --- STATE MANAGEMENT ---
       const DEFAULT_RATE = 1.5; // 기본 읽기 속도 (고정)
-      const APP_VERSION = '2026.12.31-fast3'; // 배포 후 설정 화면 맨 아래에서 이 값이 보이면 새 버전 적용 완료
+      const APP_VERSION = '2026.12.31-bg'; // 배포 후 설정 화면 맨 아래에서 이 값이 보이면 새 버전 적용 완료
       document.getElementById('app-version').textContent = APP_VERSION;
       let state = {
         documents: [],          // 서재 (마지막으로 읽은 순)
@@ -629,7 +629,7 @@
         pitch: parseFloat(lsGet('tts_pitch')) || 1.0,
         fontSize: parseInt(lsGet('tts_font_size')) || 16,
         playerPos: lsGet('tts_player_pos') || 'bottom',
-        wakeLockEnabled: lsGet('tts_wake_lock') !== 'false',
+        wakeLockEnabled: lsGet('tts_wake_lock') === 'true', // 기본: 꺼짐 (화면이 꺼져도 계속 읽음)
         autoSaver: lsGet('tts_auto_saver') !== 'false',
         autoScroll: true,
         bookmarks: [] // 현재 문서의 책갈피 [{ sentenceIdx, createdAt }]
@@ -1753,105 +1753,211 @@
       });
 
       // --- PLAYBACK CONTROL ENGINE ---
+      // ============================================================
+      // [화면 꺼져도 계속 읽기]
+      //  1) 문장을 하나씩 넘기지 않고 앞으로 읽을 문장(최대 30개)을 음성 엔진에 미리 넘겨 둡니다.
+      //     화면이 꺼져 브라우저가 페이지를 느리게 돌려도 엔진은 줄 선 문장을 계속 읽습니다.
+      //  2) 재생 중에는 들리지 않는 아주 작은 소리를 반복 재생해서
+      //     휴대폰이 이 페이지를 '음악 재생 중'으로 보고 멈추지 않게 합니다.
+      //     잠금 화면/이어폰 버튼(재생·일시정지·이전·다음)도 이것으로 동작합니다.
+      // [스피커로 소리 안 나던 문제]
+      //  아이폰이 무음(벨소리 끔) 모드이면 웹 음성은 스피커로 나오지 않고 이어폰으로만 나옵니다.
+      //  위의 '재생용 소리'를 켜고 오디오 모드를 'playback'(음악 앱과 같은 방식)으로 바꿔
+      //  무음 모드에서도 스피커로 들리게 합니다.
+      // ============================================================
+      const QUEUE_AHEAD = 30;
+      let playToken = 0;          // 멈춤/이동 때 바뀜 → 예전 문장의 콜백은 무시
+      let queuedUpTo = 0;         // 다음에 엔진에 넘길 문장 번호
+      let liveUtterances = [];    // 크롬에서 콜백이 사라지는 버그 방지용 참조 보관
+
+      const keepAlive = (() => {
+        let el = null;
+        function silentWavUrl() {
+          // 8kHz·16bit·1초, 진폭 ±1 (사람 귀에 들리지 않는 수준) — 완전 무음이면 일부 휴대폰이 재생으로 보지 않음
+          const rate = 8000, n = rate, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+          const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+          str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+          v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+          v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+          str(36, 'data'); v.setUint32(40, n * 2, true);
+          for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, (i & 1) ? 1 : -1, true);
+          return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+        }
+        function setPlaybackSession() {
+          try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* 지원 안 함 */ }
+        }
+        return {
+          start() {
+            setPlaybackSession();
+            if (!el) {
+              el = new Audio(silentWavUrl());
+              el.loop = true;
+              el.preload = 'auto';
+              el.setAttribute('playsinline', '');
+              el.setAttribute('webkit-playsinline', '');
+            }
+            const p = el.play();
+            if (p && p.catch) p.catch(err => console.info('재생 유지용 오디오 시작 실패:', err && err.name));
+          },
+          stop() {
+            if (el) el.pause();
+          }
+        };
+      })();
+
+      // --- 잠금 화면 / 이어폰 버튼 ---
+      const hasMediaSession = 'mediaSession' in navigator;
+      function updateMediaSession() {
+        if (!hasMediaSession) return;
+        try {
+          navigator.mediaSession.playbackState = state.isPlaying ? 'playing' : 'paused';
+          const doc = getActiveDoc();
+          if (!doc) return;
+          const total = state.sentences.length;
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: doc.name.replace(/\.txt$/i, ''),
+            artist: `${state.currentSentenceIdx + 1} / ${total} 문장 · ${total ? Math.round((state.currentSentenceIdx + 1) / total * 100) : 0}%`,
+            album: 'VoiceReader',
+            artwork: [{ src: document.querySelector('link[rel="apple-touch-icon"]').href, sizes: '180x180', type: 'image/png' }]
+          });
+        } catch (e) { /* 무시 */ }
+      }
+      if (hasMediaSession) {
+        const set = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch (e) {} };
+        set('play', () => playSpeech());
+        set('pause', () => pauseSpeech());
+        set('stop', () => pauseSpeech());
+        set('previoustrack', () => jumpToSentence(state.currentSentenceIdx - 1, state.isPlaying));
+        set('nexttrack', () => jumpToSentence(state.currentSentenceIdx + 1, state.isPlaying));
+      }
+
+      function pickVoice() {
+        if (!state.selectedVoiceName) return null;
+        let voiceObj = state.voices.find(v => v.name === state.selectedVoiceName);
+        // 인터넷이 필요한 음성인데 오프라인이면, 기기에 내장된 한국어 음성으로 대신 읽음
+        if (voiceObj && voiceObj.localService === false && isOffline()) {
+          const fallback = state.voices.find(v => v.localService && /ko/i.test(v.lang)) || state.voices.find(v => v.localService);
+          if (fallback) {
+            if (!pickVoice._warned) {
+              pickVoice._warned = true;
+              showToast(`오프라인이라 '${fallback.name}' 음성으로 읽어요.`, 'info');
+            }
+            voiceObj = fallback;
+          }
+        }
+        return voiceObj || null;
+      }
+
+      function finishBook() {
+        playToken++;
+        state.currentSentenceIdx = state.sentences.length - 1;
+        state.isPlaying = false;
+        keepAlive.stop();
+        releaseWakeLock();
+        saveCurrentProgress();
+        flushCurrentProgress();
+        updatePlaybackUI();
+        updatePlayButtonIcon();
+      }
+
+      function makeUtterance(idx, token, voice) {
+        const u = new SpeechSynthesisUtterance(state.sentences[idx]);
+        if (voice) { u.voice = voice; u.lang = voice.lang; } else { u.lang = 'ko-KR'; }
+        u.rate = state.rate;
+        u.pitch = state.pitch;
+        u.onstart = () => {
+          if (token !== playToken) return;
+          if (state.currentSentenceIdx !== idx) {
+            state.currentSentenceIdx = idx;
+            saveCurrentProgress();
+            updatePlaybackUI();
+          }
+          updateMediaSession();
+        };
+        u.onend = () => {
+          if (token !== playToken) return;
+          liveUtterances.shift();
+          if (idx >= state.sentences.length - 1) { finishBook(); return; }
+          // onstart 가 오지 않는 기기 대비: 끝난 문장의 다음 문장을 현재 위치로
+          if (state.currentSentenceIdx <= idx) {
+            state.currentSentenceIdx = idx + 1;
+            saveCurrentProgress();
+            updatePlaybackUI();
+          }
+          refillQueue(token);
+        };
+        u.onerror = (ev) => {
+          if (token !== playToken) return;
+          if (ev && (ev.error === 'interrupted' || ev.error === 'canceled')) return;
+          console.warn('Speech error:', ev && ev.error);
+        };
+        return u;
+      }
+
+      function refillQueue(token) {
+        const n = state.sentences.length;
+        const voice = pickVoice();
+        while (queuedUpTo < n && queuedUpTo - state.currentSentenceIdx < QUEUE_AHEAD) {
+          const u = makeUtterance(queuedUpTo, token, voice);
+          liveUtterances.push(u);
+          synth.speak(u);
+          queuedUpTo++;
+        }
+      }
+
+      // 지금 문장부터 읽기 시작 (속도·음성을 바꿨을 때도 이것으로 다시 시작)
       function speakCurrentSentence() {
         if (!synth) {
           showToast('이 브라우저는 음성 재생을 지원하지 않습니다.', 'error');
           return;
         }
         if (!state.sentences || state.sentences.length === 0) return;
-        if (state.currentSentenceIdx >= state.sentences.length) {
-          state.currentSentenceIdx = 0;
-          pauseSpeech();
-          return;
-        }
+        if (state.currentSentenceIdx >= state.sentences.length) state.currentSentenceIdx = 0;
 
-        stopSpeech();
+        const token = ++playToken;
+        synth.cancel();
+        liveUtterances = [];
+        keepAlive.start();          // 사용자가 누른 순간에 시작해야 아이폰에서 허용됨
         requestWakeLock();
+        if (synth.paused) synth.resume();
 
-        const text = state.sentences[state.currentSentenceIdx];
-        currentUtterance = new SpeechSynthesisUtterance(text);
-        if (state.selectedVoiceName) {
-          let voiceObj = state.voices.find(v => v.name === state.selectedVoiceName);
-          // 인터넷이 필요한 음성인데 오프라인이면, 기기에 내장된 한국어 음성으로 대신 읽음
-          if (voiceObj && voiceObj.localService === false && isOffline()) {
-            const fallback = state.voices.find(v => v.localService && /ko/i.test(v.lang)) || state.voices.find(v => v.localService);
-            if (fallback) {
-              if (!speakCurrentSentence._warned) {
-                speakCurrentSentence._warned = true;
-                showToast(`오프라인이라 '${fallback.name}' 음성으로 읽어요.`, 'info');
-              }
-              voiceObj = fallback;
-            }
-          }
-          if (voiceObj) currentUtterance.voice = voiceObj;
-        }
-        currentUtterance.rate = state.rate;
-        currentUtterance.pitch = state.pitch;
-
-        currentUtterance.onend = () => {
-          if (state.isPlaying) {
-            state.currentSentenceIdx++;
-            saveCurrentProgress();
-            if (state.currentSentenceIdx < state.sentences.length) {
-              updatePlaybackUI();
-              speakCurrentSentence();
-            } else {
-              state.currentSentenceIdx = state.sentences.length - 1;
-              state.isPlaying = false;
-              state.isPaused = false;
-              releaseWakeLock();
-              updatePlayButtonIcon();
-              saveCurrentProgress();
-              flushCurrentProgress();
-            }
-          }
-        };
-
-        currentUtterance.onerror = (err) => {
-          console.warn('Speech error:', err);
-          releaseWakeLock();
-        };
-
-        synth.speak(currentUtterance);
         state.isPlaying = true;
         state.isPaused = false;
+        queuedUpTo = state.currentSentenceIdx;
+        refillQueue(token);
         updatePlaybackUI();
         updatePlayButtonIcon();
+        updateMediaSession();
       }
 
       function playSpeech() {
-        if (!synth) {
-          showToast('이 브라우저는 음성 재생을 지원하지 않습니다.', 'error');
-          return;
-        }
-        if (synth.paused && state.isPaused) {
-          synth.resume();
-          state.isPlaying = true;
-          state.isPaused = false;
-          requestWakeLock();
-          updatePlayButtonIcon();
-        } else {
-          speakCurrentSentence();
-        }
+        speakCurrentSentence(); // 멈췄던 문장의 처음부터 다시 읽음 (기기마다 '이어 말하기'가 불안정해서)
       }
 
       function pauseSpeech() {
-        if (synth && synth.speaking) {
-          synth.pause();
-          state.isPlaying = false;
-          state.isPaused = true;
-          releaseWakeLock();
-          updatePlayButtonIcon();
-          flushCurrentProgress();
-        }
+        if (!state.isPlaying) return;
+        playToken++;
+        if (synth) synth.cancel();
+        liveUtterances = [];
+        state.isPlaying = false;
+        state.isPaused = true;
+        keepAlive.stop();
+        releaseWakeLock();
+        updatePlayButtonIcon();
+        updateMediaSession();
+        flushCurrentProgress();
       }
 
       function stopSpeech() {
+        playToken++;
         if (synth) synth.cancel();
+        liveUtterances = [];
         state.isPlaying = false;
         state.isPaused = false;
+        keepAlive.stop();
         releaseWakeLock();
         updatePlayButtonIcon();
+        updateMediaSession();
       }
 
       // 이동은 즉시 화면에 반영하고, 저장은 3초 묶음 저장(연속 탭/슬라이더 드래그 시 서버 호출 최소화)
@@ -2253,13 +2359,21 @@
         lsSet('tts_pitch', state.pitch);
       });
 
+      // 미리 넘겨 둔 문장들은 예전 속도/음높이로 읽히므로, 슬라이더를 놓으면 지금 문장부터 다시 시작
+      [inputRate, inputPitch].forEach(el => el.addEventListener('change', () => {
+        if (state.isPlaying) speakCurrentSentence();
+      }));
+
       btnTestVoice.addEventListener('click', () => {
         if (!synth) {
           showToast('이 브라우저는 음성 재생을 지원하지 않습니다.', 'error');
           return;
         }
+        if (state.isPlaying) pauseSpeech();
         synth.cancel();
+        keepAlive.start();
         const testUtterance = new SpeechSynthesisUtterance('안녕하세요! 선택하신 음성입니다. 반가워요.');
+        testUtterance.onend = testUtterance.onerror = () => { if (!state.isPlaying) keepAlive.stop(); };
         if (state.selectedVoiceName) {
           const v = state.voices.find(item => item.name === state.selectedVoiceName);
           if (v) testUtterance.voice = v;
