@@ -609,7 +609,7 @@
 
       // --- STATE MANAGEMENT ---
       const DEFAULT_RATE = 1.5; // 기본 읽기 속도 (고정)
-      const APP_VERSION = '2026.12.31-fast2'; // 배포 후 설정 화면 맨 아래에서 이 값이 보이면 새 버전 적용 완료
+      const APP_VERSION = '2026.12.31-fast3'; // 배포 후 설정 화면 맨 아래에서 이 값이 보이면 새 버전 적용 완료
       document.getElementById('app-version').textContent = APP_VERSION;
       let state = {
         documents: [],          // 서재 (마지막으로 읽은 순)
@@ -2371,7 +2371,10 @@
       // --- (선택) 오프라인으로 앱 열기: index.html 옆에 sw.js 를 함께 올렸을 때만 동작합니다 ---
       // sw.js 가 없으면 조용히 넘어가고, 앱의 다른 기능에는 아무 영향이 없습니다.
       if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
-        navigator.serviceWorker.register('sw.js').catch(err => console.warn('서비스 워커 등록 실패:', err));
+        // updateViaCache:'none' → sw.js 를 매번 서버에서 확인해서, 바뀌면 바로 새 화면으로 바뀜
+        navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+          .then(reg => reg.update())
+          .catch(err => console.warn('서비스 워커 등록 실패:', err));
       }
 
       // --- START ---
